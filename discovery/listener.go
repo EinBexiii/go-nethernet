@@ -73,6 +73,8 @@ func (conf ListenConfig) Listen(addr string) (*Listener, error) {
 	l := &Listener{
 		conn: conn,
 
+		reliableSession: rand.Uint64() | 1,
+
 		conf: conf,
 
 		addresses: make(map[uint64]address),
@@ -128,6 +130,13 @@ type Listener struct {
 	responses   map[uint64][]byte
 	responsesMu sync.RWMutex
 
+	// Minecraft 26.70 reliable discovery: peers that sent reliable packets get reliable answers.
+	reliablePeers   sync.Map // network ID -> true
+	reliableSeen    sync.Map // [session, sequence] -> true
+	pendingAcks     sync.Map // our sequence -> true
+	reliableSeq     atomic.Uint64
+	reliableSession uint64
+
 	// closed is a channel that is closed when the Listener closes.
 	closed chan struct{}
 	// once ensures the Listener is closed only once.
@@ -155,10 +164,18 @@ func (l *Listener) Signal(ctx context.Context, signal *nethernet.Signal) error {
 			return fmt.Errorf("no address found for network ID: %d", networkID)
 		}
 
-		return l.write(&MessagePacket{
+		msg := &MessagePacket{
 			RecipientID: networkID,
 			Data:        signal.String(),
-		}, addr.addr)
+		}
+		if _, ok := l.reliablePeers.Load(networkID); !ok {
+			return l.write(msg, addr.addr)
+		}
+		seq := l.reliableSeq.Add(1)
+		pk := &ReliablePacket{RecipientID: networkID, SessionID: l.reliableSession, Sequence: seq, Inner: msg, InnerSender: l.conf.NetworkID}
+		l.pendingAcks.Store(seq, true)
+		go l.retransmit(pk, seq, addr.addr)
+		return l.write(pk, addr.addr)
 	}
 }
 
@@ -278,6 +295,24 @@ func (l *Listener) handlePacket(data []byte, addr net.Addr) error {
 		err = l.handleResponse(pk, senderID)
 	case *MessagePacket:
 		err = l.handleMessage(pk, senderID)
+	case *ReliablePacket:
+		if pk.RecipientID != l.conf.NetworkID {
+			return nil
+		}
+		l.reliablePeers.Store(senderID, true)
+		if werr := l.write(&AckPacket{RecipientID: senderID, SessionID: pk.SessionID, Sequence: pk.Sequence}, addr); werr != nil {
+			return fmt.Errorf("write ack: %w", werr)
+		}
+		// A retransmission is acknowledged again but handled once.
+		key := [2]uint64{pk.SessionID, pk.Sequence}
+		if _, dup := l.reliableSeen.LoadOrStore(key, true); dup {
+			return nil
+		}
+		// Vanilla stops resending after ~10 s; forget the key well after that.
+		time.AfterFunc(time.Minute, func() { l.reliableSeen.Delete(key) })
+		err = l.handleMessage(pk.Inner, senderID)
+	case *AckPacket:
+		l.pendingAcks.Delete(pk.Sequence)
 	default:
 		err = fmt.Errorf("unknown packet: %T", pk)
 	}
@@ -481,4 +516,20 @@ func (ctx listenerContext) Err() error {
 // Value returns nil for any key, as no values are associated with the context.
 func (listenerContext) Value(any) any {
 	return nil
+}
+
+// retransmit resends a reliable packet until it is acknowledged, as Minecraft 26.70 does (about every 500 ms).
+func (l *Listener) retransmit(pk *ReliablePacket, seq uint64, addr net.Addr) {
+	for i := 0; i < 20; i++ {
+		select {
+		case <-l.closed:
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+		if _, ok := l.pendingAcks.Load(seq); !ok {
+			return
+		}
+		_ = l.write(pk, addr)
+	}
+	l.pendingAcks.Delete(seq)
 }

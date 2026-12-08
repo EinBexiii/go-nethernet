@@ -29,6 +29,9 @@ func Marshal(pk Packet, senderID uint64) []byte {
 		PacketID: pk.ID(),
 		SenderID: senderID,
 	}
+	if id := pk.ID(); id == IDReliablePacket || id == IDAckPacket {
+		h.Version = 1
+	}
 	h.Write(buf)
 
 	pk.Write(buf)
@@ -79,6 +82,18 @@ func Unmarshal(b []byte) (Packet, uint64, error) {
 		pk = &ResponsePacket{}
 	case IDMessagePacket:
 		pk = &MessagePacket{}
+	case IDReliablePacket:
+		r := &ReliablePacket{}
+		if err := r.Read(buf); err != nil {
+			return nil, h.SenderID, err
+		}
+		return r, h.SenderID, nil
+	case IDAckPacket:
+		a := &AckPacket{}
+		if err := a.Read(buf); err != nil {
+			return nil, h.SenderID, err
+		}
+		return a, h.SenderID, nil
 	default:
 		return nil, h.SenderID, fmt.Errorf("unknown packet ID: %d", h.PacketID)
 	}
@@ -126,6 +141,8 @@ const (
 	IDRequestPacket uint16 = iota
 	IDResponsePacket
 	IDMessagePacket
+	IDReliablePacket
+	IDAckPacket
 )
 
 // Header describes the binary structure of the initial bytes of a packet
@@ -135,6 +152,8 @@ type Header struct {
 	PacketID uint16
 	// SenderID is the ID of the network that sent the packet.
 	SenderID uint64
+	// Version is 1 for the reliable packets of Minecraft 26.70, 0 otherwise.
+	Version uint64
 }
 
 // Read reads and decodes the Header from the [io.Reader].
@@ -158,5 +177,5 @@ func (h *Header) Read(r io.Reader) error {
 func (h *Header) Write(w io.Writer) {
 	_ = binary.Write(w, binary.LittleEndian, h.PacketID)
 	_ = binary.Write(w, binary.LittleEndian, h.SenderID)
-	_, _ = w.Write(make([]byte, 8))
+	_ = binary.Write(w, binary.LittleEndian, h.Version)
 }
